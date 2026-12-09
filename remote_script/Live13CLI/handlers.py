@@ -3,13 +3,15 @@
 # survive a reload (the id registry) lives on the surface object.
 from __future__ import absolute_import
 
+import collections
+import json
 import sys
 import time
 import warnings
 
 import Live
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 # Properties Live 13 marks deprecated (each read logs a DeprecationWarning as an
@@ -45,11 +47,12 @@ def dispatch(surface, cmd, args):
         try:
             return fn(surface, args)
         finally:
-            surface._lcli_warnings = sorted(set(str(w.message) for w in caught))
+            # merge, not overwrite: batch steps each dispatch, and _run_once resets the list per request
+            surface._lcli_warnings = sorted(set(getattr(surface, "_lcli_warnings", None) or ()) |
+                                            set(str(w.message) for w in caught))
 
 
 IDEMPOTENCY_CACHE = 256
-WRITE_COMMANDS = ("set", "call", "batch")
 
 
 def run(surface, request):
@@ -57,28 +60,41 @@ def run(surface, request):
     so the whole request path is reloadable.
     A request with "key" is run at most once per script instance: a repeat gets the
     first reply back with "replayed": true (idea from 6uclz1/ableton-cli)."""
-    key = request.get("key")
+    key = _cache_key(request.get("key"))
     cache = getattr(surface, "_lcli_replies", None)
-    if cache is None:
-        cache = surface._lcli_replies = []
+    if not isinstance(cache, dict):  # absent, or the list an older handlers.py left before a reload
+        cache = surface._lcli_replies = dict((_cache_key(k), r) for k, r in (cache or ()))
     if key is not None:
-        for k, r in cache:
-            if k == key:
-                r = dict(r)
-                r["replayed"] = True
-                return r
+        r = cache.get(key)
+        if r is not None:
+            r = dict(r)
+            r["replayed"] = True
+            return r
     reply = _run_once(surface, request)
     if key is not None:
-        cache.append((key, reply))
-        del cache[:-IDEMPOTENCY_CACHE]
+        cache[key] = reply  # dicts keep insertion order: the first key is the oldest
+        while len(cache) > IDEMPOTENCY_CACHE:
+            del cache[next(iter(cache))]
     return reply
+
+
+def _cache_key(key):
+    """A dict key for an idempotency key; a JSON list or object becomes its canonical text."""
+    try:
+        hash(key)
+        return key
+    except TypeError:
+        return ("json", json.dumps(key, sort_keys=True))
 
 
 def _run_once(surface, request):
     surface._lcli_warnings = []
     surface._lcli_unsafe = request.get("unsafe") is True
     try:
-        result = dispatch(surface, request.get("cmd"), request.get("args") or {})
+        args = request.get("args") or {}
+        if not isinstance(args, dict):
+            raise CommandError("bad-arg", "args must be a JSON object")
+        result = dispatch(surface, request.get("cmd"), args)
         reply = {"ok": True, "result": result}
     except CommandError as e:
         reply = {"ok": False, "error": e.code, "message": e.message}
@@ -145,12 +161,16 @@ def _id_for(surface, obj):
             del reg["by_id"][old]
             reg["by_key"].pop(reg["key_of"].pop(old, None), None)
             reg.get("vector_of", {}).pop(old, None)
-    reg["by_id"][oid] = obj  # refresh the wrapper we hold
+    reg["by_id"].pop(oid, None)  # refresh the wrapper we hold and mark it recently used
+    reg["by_id"][oid] = obj
     return oid
 
 
 def _obj_for_id(surface, oid):
-    obj = _registry(surface)["by_id"].get(oid)
+    by_id = _registry(surface)["by_id"]
+    obj = by_id.pop(oid, None)
+    if obj is not None:
+        by_id[oid] = obj  # most recently used last: eviction takes the least recently used
     if obj is None:
         raise CommandError("bad-id", "no object with id %d (ids come from earlier replies; past %d ids the oldest are forgotten)" % (oid, REGISTRY_CAP))
     if _is_live_object(obj) and not _valid(obj):
@@ -194,11 +214,16 @@ def _resolve(surface, path):
         if tok.startswith("_"):
             raise CommandError("bad-path", "private names are not reachable: %r" % tok)
         try:
-            if tok.lstrip("-").isdigit():
-                obj = list(obj)[int(tok)]
+            if tok.isdigit():
+                try:  # Live's vectors index directly; copying the whole list per hop is only the fallback
+                    obj = obj[int(tok)]
+                except (TypeError, KeyError):
+                    obj = list(obj)[int(tok)]
+            elif tok[:1] == "-" and tok[1:].isdigit():
+                obj = list(obj)[int(tok)]  # negative: not every Live vector takes it
             else:
                 obj = getattr(obj, tok)
-        except (IndexError, AttributeError, TypeError) as e:
+        except (IndexError, AttributeError, TypeError, ValueError) as e:
             raise CommandError("bad-path", "%s -> %r failed: %s" % (" ".join(walked), tok, e))
         walked.append(tok)
     if _is_live_object(obj) and not _valid(obj):
@@ -239,9 +264,11 @@ def _plain(surface, value, expand=True):
                 # remember the Live vector each item came from, so the edited items
                 # can be handed back as that same vector (Live vectors cannot be built
                 # from Python, e.g. MidiNoteVector for apply_note_modifications)
-                parents = _registry(surface).setdefault("vector_of", {})
+                reg = _registry(surface)
+                parents = reg.setdefault("vector_of", {})
                 for d in out:
-                    if isinstance(d, dict) and "id" in d:
+                    # an id already evicted (vector over REGISTRY_CAP) must not be re-added: it would never be freed
+                    if isinstance(d, dict) and "id" in d and d["id"] in reg["by_id"]:
                         parents[d["id"]] = value
             return out
         return {"count": len(items)}
@@ -302,7 +329,7 @@ def _arg_in(surface, value):
     Lists become tuples (Live's functions take tuples)."""
     if isinstance(value, dict):
         if set(value) == {"id"}:
-            return _not_callable(_obj_for_id(surface, int(value["id"])))
+            return _not_callable(_obj_for_id(surface, _int_id(value["id"])))
         if set(value) == {"path"}:
             return _not_callable(_resolve(surface, value["path"]))
         if "vector" in value and set(value) <= {"vector", "items"}:
@@ -324,6 +351,8 @@ def _arg_in(surface, value):
             for item in items:
                 try:
                     vec.append(_arg_in(surface, item))
+                except CommandError:
+                    raise
                 except Exception as e:
                     raise CommandError("bad-arg", "%s.append(%r): %s" % (value["vector"], item, e))
             return vec
@@ -334,12 +363,32 @@ def _arg_in(surface, value):
                 if isinstance(a, dict):
                     return cls(**dict((k, _arg_in(surface, v)) for k, v in a.items()))
                 return cls(*[_arg_in(surface, v) for v in a])
+            except CommandError:
+                raise
             except Exception as e:
                 raise CommandError("bad-arg", "%s(%r): %s" % (value["new"], a, e))
         raise CommandError("bad-arg", "object arguments are {\"id\": N}, {\"path\": \"...\"}, {\"new\": \"Module.Class\", \"args\": ...} or {\"vector\": \"Module.Vector\", \"items\": [...]}")
     if isinstance(value, list):
         return tuple(_arg_in(surface, v) for v in value)
     return value
+
+
+def _int_id(value):
+    if type(value) is not int:  # bool is an int subclass; "5", 5.5 and null are not ids
+        raise CommandError("bad-arg", "an id is an integer, got %r" % (value,))
+    return value
+
+
+def _number_arg(args, name, default, integer=False):
+    """A numeric argument (missing, null or 0 gives the default), never a bool, NaN, infinite or negative."""
+    v = args.get(name) or default
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")) or v < 0:
+        raise CommandError("bad-arg", "%s must be a non-negative number, got %r" % (name, args.get(name)))
+    if integer:
+        if v != int(v):
+            raise CommandError("bad-arg", "%s must be an integer, got %r" % (name, args.get(name)))
+        return int(v)
+    return float(v)
 
 
 def _coerce_like(current, value):
@@ -358,6 +407,8 @@ def _coerce_like(current, value):
 def _member_name(name, what):
     if not name:
         raise CommandError("bad-arg", "missing %s name" % what)
+    if not isinstance(name, str):
+        raise CommandError("bad-arg", "%s name must be a string, got %r" % (what, name))
     if name.startswith("_"):
         raise CommandError("bad-arg", "private names are not reachable: %r" % name)
     return name
@@ -412,18 +463,21 @@ def _check_unsafe(surface, name, args):
 
 
 def _check_expect(surface, args):
-    """--expect {"<path>": "<name>", ...}: every object must exist with that name."""
+    """--expect {"<path>": "<name>", ...}: every object must exist with that name.
+    Returns the checked (name, object) pairs; empty when there is no expect."""
     expect = args.get("expect")
     if not expect:
-        return False
+        return []
     if not isinstance(expect, dict):
         raise CommandError("bad-arg", "expect is a JSON map {\"<path>\": \"<name>\"}")
+    checked = []
     for path, want in expect.items():
         obj = _resolve(surface, path)
         got = getattr(obj, "name", None)
         if got != want:
             raise CommandError("expect-failed", "%s is %r, expected %r; nothing was run" % (path, got, want))
-    return True
+        checked.append((want, obj))
+    return checked
 
 
 # child list each delete function indexes, on the object the call is made on
@@ -465,7 +519,6 @@ def _same_object(a, b):
 def _guard_destructive(surface, obj, name, call_args, args):
     """delete_* / remove_* need --force, or --expect naming the exact object the call
     destroys with its current name (every other expect entry must match too)."""
-    expect = args.get("expect")
     checked = _check_expect(surface, args)
     if not name.startswith(DESTRUCTIVE_PREFIXES) or args.get("force"):
         return
@@ -477,8 +530,8 @@ def _guard_destructive(surface, obj, name, call_args, args):
             "%s removes something that cannot be matched to one object, so --expect cannot confirm it: pass --force; nothing was run" % name)
     if not checked:
         raise CommandError("needs-expect", "%s removes %r: confirm it with %s" % (name, getattr(target, "name", None), hint))
-    for path, want in expect.items():
-        if isinstance(want, str) and _same_object(_resolve(surface, path), target):
+    for want, obj in checked:  # the objects _check_expect resolved: each path is resolved once
+        if isinstance(want, str) and _same_object(obj, target):
             return
     raise CommandError(
         "expect-failed",
@@ -687,18 +740,29 @@ def cmd_batch(surface, args):
         raise CommandError("bad-arg", "batch needs a non-empty list of steps")
     if len(steps) > MAX_BATCH_STEPS:
         raise CommandError("bad-arg", "batch has %d steps; the limit is %d" % (len(steps), MAX_BATCH_STEPS))
+    # Check every step before running any, so a malformed step cannot abort a batch
+    # whose earlier steps already changed the set.
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise CommandError("bad-arg", "step %d: a step is {\"cmd\": ..., \"args\": {...}}; nothing was run" % i)
+        cmd = step.get("cmd")
+        if cmd in ("batch", "reload", "survey", "watch"):
+            raise CommandError("bad-arg", "step %d: %s cannot run inside a batch; nothing was run" % (i, cmd))
+        if not isinstance(step.get("args") or {}, dict):
+            raise CommandError("bad-arg", "step %d: args must be a JSON object; nothing was run" % i)
     results = []
     with _UndoStep(surface):
         for i, step in enumerate(steps):
-            cmd = step.get("cmd")
-            if cmd in ("batch", "reload", "survey", "watch"):
-                raise CommandError("bad-arg", "step %d: %s cannot run inside a batch" % (i, cmd))
             try:
-                results.append({"ok": True, "result": dispatch(surface, cmd, step.get("args") or {})})
+                results.append({"ok": True, "result": dispatch(surface, step.get("cmd"), step.get("args") or {})})
             except CommandError as e:
                 results.append({"ok": False, "error": e.code, "message": e.message})
                 if not args.get("continue"):
                     break
+            except Exception as e:
+                if not args.get("continue"):
+                    raise  # as before: the whole batch replies "exception"
+                results.append({"ok": False, "error": "exception", "message": repr(e)[:300]})
     return {"steps": results, "done": sum(1 for r in results if r["ok"]), "total": len(steps)}
 
 
@@ -784,6 +848,25 @@ def _unsubscribe(surface, sub):
         subs.remove(sub)
 
 
+def _close_with(surface, conn):
+    """One closer per connection, which ends every subscription still open on it, so
+    ended subscriptions are not pinned on the connection until it closes."""
+    conns = getattr(surface, "_lcli_watch_conns", None)
+    if conns is None:
+        conns = surface._lcli_watch_conns = []
+    if any(c is conn for c in conns):
+        return
+
+    def close_all():
+        for sub in list(_subs(surface)):
+            if sub["conn"] is conn:
+                _unsubscribe(surface, sub)
+        conns[:] = [c for c in conns if c is not conn]
+
+    conns.append(conn)
+    surface.lcli_on_close(conn, close_all)
+
+
 def cmd_watch(surface, args):
     """Stream changes of one or more properties. args: {"subs": [{"path": "...", "prop": "name" or "*"}],
     "every": ms}. The reply lists the subscriptions with their current values; events follow on
@@ -791,7 +874,7 @@ def cmd_watch(surface, args):
     conn = getattr(surface, "lcli_conn", None)
     if conn is None or not hasattr(surface, "lcli_send"):
         raise CommandError("no-stream", "this transport cannot stream; restart Live after install.sh")
-    every = float(args.get("every") or 0) / 1000.0
+    every = _number_arg(args, "every", 0) / 1000.0
     wanted = args.get("subs") or []
     if not wanted:
         raise CommandError("bad-arg", "watch needs at least one {path, prop}")
@@ -839,8 +922,8 @@ def cmd_watch(surface, args):
                         continue
                     raise CommandError("live-refused", "add_%s_listener: %s" % (prop, e))
                 _subs(surface).append(sub)
-                surface.lcli_on_close(conn, lambda sub=sub: _unsubscribe(surface, sub))
                 made.append(sub)
+                _close_with(surface, conn)
     except Exception:
         for sub in made:
             _unsubscribe(surface, sub)
@@ -861,7 +944,7 @@ def cmd_watch(surface, args):
 
 def tick(surface):
     """Called by the transport every pump: coalesced sends and deleted objects."""
-    now = time.time()
+    now = time.monotonic()  # a wall-clock jump must not stall or burst coalesced sends
     for sub in list(_subs(surface)):
         if not _valid(sub["obj"]):
             surface.lcli_send(sub["conn"], _event(sub, "gone"))
@@ -940,7 +1023,7 @@ def _browser_path(path):
 def _item_arg(surface, spec):
     """An item given as {"id": N} or a browser path "root/Folder/Name"."""
     if isinstance(spec, dict) and "id" in spec:
-        return _obj_for_id(surface, int(spec["id"]))
+        return _obj_for_id(surface, _int_id(spec["id"]))
     if isinstance(spec, str):
         return _browser_path(spec)
     raise CommandError("bad-arg", "item is {\"id\": N} or a browser path like \"audio_effects/Reverb\"")
@@ -975,23 +1058,23 @@ def cmd_search(surface, args):
             raise CommandError("bad-arg", "search needs text")
         roots = args.get("roots") or ["audio_effects", "instruments", "midi_effects", "max_for_live", "drums",
                                       "sounds", "user_library"] + [f.name for f in _browser().user_folders]
-        queue = []
+        queue = collections.deque()  # breadth-first: popleft is O(1), list.pop(0) shifted the whole queue
         for r in roots:
             item = _browser_path(r)
             queue.append((item, r, 0))
         n = getattr(surface, "_lcli_search_next", 1)
         surface._lcli_search_next = n + 1
         token = "s%d" % n
-        job = jobs[token] = {"text": text, "queue": queue, "limit": int(args.get("limit") or 50),
-                             "depth": int(args.get("depth") or 8), "loadable": bool(args.get("loadable")),
+        job = jobs[token] = {"text": text, "queue": queue, "limit": _number_arg(args, "limit", 50, integer=True),
+                             "depth": _number_arg(args, "depth", 8, integer=True), "loadable": bool(args.get("loadable")),
                              "found": 0, "visited": 0}
         for k in list(jobs):  # keep a few jobs only
             if k != token and len(jobs) > 8:
                 del jobs[k]
-    start = time.time()
+    start = time.monotonic()
     matches = []
-    while job["queue"] and time.time() - start < SEARCH_BUDGET_S and job["found"] < job["limit"]:
-        item, where, depth = job["queue"].pop(0)
+    while job["queue"] and time.monotonic() - start < SEARCH_BUDGET_S and job["found"] < job["limit"]:
+        item, where, depth = job["queue"].popleft()
         job["visited"] += 1
         if depth > 0 and job["text"] in item.name.lower() and (item.is_loadable or not job["loadable"]):
             d = _item_summary(surface, item)
@@ -1057,8 +1140,9 @@ def cmd_load(surface, args):
         pos = args.get("position")
         if pos is not None and target is None:
             song.move_device(dev, track, int(pos))
-    out = {"loaded": _summary(surface, dev), "index": list(track.devices).index(dev) if dev in list(track.devices) else None,
-           "devices": [d.name for d in track.devices], "item_uri": getattr(item, "uri", None)}
+            after = list(track.devices)  # the move changed the order: one fresh snapshot
+    out = {"loaded": _summary(surface, dev), "index": after.index(dev) if dev in after else None,
+           "devices": [d.name for d in after], "item_uri": getattr(item, "uri", None)}
     if gone and target is None:
         # an instrument loaded onto a track that has one replaces it (undo brings it back)
         out["replaced"] = gone

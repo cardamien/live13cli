@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"time"
 )
 
 // Live writes ~/Library/Preferences/Ableton/Live <version>/Log.txt. The newest
@@ -22,28 +23,74 @@ func liveLogPath() (string, error) {
 	if len(matches) == 0 {
 		return "", fmt.Errorf("no Live Log.txt under ~/Library/Preferences/Ableton")
 	}
-	sort.Slice(matches, func(i, j int) bool {
-		a, _ := os.Stat(matches[i])
-		b, _ := os.Stat(matches[j])
-		return a.ModTime().After(b.ModTime())
-	})
-	return matches[0], nil
+	// Stat each once: a log that vanishes or cannot be read is skipped, and the sort
+	// compares fixed times even while Live writes to its log.
+	type logFile struct {
+		path string
+		mod  time.Time
+	}
+	var logs []logFile
+	for _, m := range matches {
+		if fi, err := os.Stat(m); err == nil {
+			logs = append(logs, logFile{m, fi.ModTime()})
+		}
+	}
+	if len(logs) == 0 {
+		return "", fmt.Errorf("no readable Live Log.txt under ~/Library/Preferences/Ableton")
+	}
+	sort.SliceStable(logs, func(i, j int) bool { return logs[i].mod.After(logs[j].mod) })
+	return logs[0].path, nil
 }
 
 // logLines returns all lines of the log (Live's log is a few MB at most).
 func logLines(path string) ([]string, error) {
+	var out []string
+	_, err := scanLines(path, 0, func(l string) { out = append(out, l) })
+	return out, err
+}
+
+// scanLines streams the log: fn gets each line from index from on (fn nil: count only).
+// It returns the number of lines. Lines before from are never kept.
+func scanLines(path string, from int, fn func(string)) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer f.Close()
-	var out []string
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<24)
+	sc.Buffer(make([]byte, 64<<10), 1<<24)
+	n := 0
 	for sc.Scan() {
-		out = append(out, sc.Text())
+		if fn != nil && n >= from {
+			fn(sc.Text())
+		}
+		n++
 	}
-	return out, sc.Err()
+	return n, sc.Err()
+}
+
+// linesSince returns the lines from index n on. A log shorter than n was started
+// again (Live restarted): then it returns all of it.
+func linesSince(path string, n int) ([]string, error) {
+	var out []string
+	total, err := scanLines(path, n, func(l string) { out = append(out, l) })
+	if err != nil || n <= total {
+		return out, err
+	}
+	return logLines(path)
+}
+
+// checkReadable fails as reading the log would (missing, or a folder), reading one byte.
+func checkReadable(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Read(make([]byte, 1)); err != nil && err != io.EOF {
+		return err
+	}
+	return nil
 }
 
 // A line counts as a problem when it is an error or warning, a message from Max,
@@ -87,11 +134,12 @@ func runLog(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return exitTransport
 	}
-	lines, err := logLines(path)
-	if err != nil {
+	// Read only what each subcommand needs; an unreadable log still exits 1 first.
+	if err := checkReadable(path); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitTransport
 	}
+	fail := func(err error) int { fmt.Fprintln(stderr, err); return exitTransport }
 	all := false
 	var rest []string
 	for _, a := range argv[1:] {
@@ -113,7 +161,11 @@ func runLog(argv []string, stdout, stderr io.Writer) int {
 	}
 	switch rest[0] {
 	case "mark":
-		fmt.Fprintln(stdout, len(lines))
+		n, err := scanLines(path, 0, nil)
+		if err != nil {
+			return fail(err)
+		}
+		fmt.Fprintln(stdout, n)
 		return exitOK
 	case "since":
 		if len(rest) != 2 {
@@ -125,10 +177,11 @@ func runLog(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "log since needs the number from log mark")
 			return exitUsage
 		}
-		if n > len(lines) {
-			n = 0 // the log was rotated (Live restarted): show everything
+		lines, err := linesSince(path, n) // a rotated log (Live restarted): all of it
+		if err != nil {
+			return fail(err)
 		}
-		ps := pick(lines[n:])
+		ps := pick(lines)
 		for _, l := range ps {
 			fmt.Fprintln(stdout, l)
 		}
@@ -142,6 +195,10 @@ func runLog(argv []string, stdout, stderr io.Writer) int {
 			if v, err := strconv.Atoi(rest[1]); err == nil && v > 0 {
 				n = v
 			}
+		}
+		lines, err := logLines(path)
+		if err != nil {
+			return fail(err)
 		}
 		ps := pick(lines)
 		if len(ps) > n {

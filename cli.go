@@ -5,9 +5,20 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
+
+// parseNumber reads a finite number of a flag: over 0 when positive, else 0 or more.
+// NaN, Inf and trailing text are refused.
+func parseNumber(s string, positive bool) (float64, bool) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || (positive && f == 0) {
+		return 0, false
+	}
+	return f, true
+}
 
 const usageText = `usage: live13cli <command> [args]
 
@@ -111,8 +122,8 @@ func buildRequest(argv []string) (map[string]any, error) {
 
 	req := map[string]any{"cmd": cmd}
 	if t, ok := flags["timeout"]; ok {
-		var secs float64
-		if _, err := fmt.Sscanf(t, "%g", &secs); err != nil || secs <= 0 {
+		secs, ok := parseNumber(t, true)
+		if !ok {
 			return nil, usageError{"--timeout needs a positive number"}
 		}
 		req["timeout"] = secs

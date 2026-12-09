@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -140,8 +141,8 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 			kind = v
 		case "--play", "--settle":
 			v, ok := next()
-			f, err := strconv.ParseFloat(v, 64)
-			if !ok || err != nil || f < 0 {
+			f, valid := parseNumber(v, false)
+			if !ok || !valid {
 				fmt.Fprintln(stderr, a+" needs seconds")
 				return exitUsage
 			}
@@ -182,33 +183,61 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 		"opening and closing the device in Max's editor",
 		"Info View text of each control (annotations are not in the Live API)",
 	}}
-	mark := func() int { ls, _ := logLines(logPath); return len(ls) }
-	collect := func(from int) []string {
-		time.Sleep(time.Duration(settle * float64(time.Second)))
-		ls, _ := logLines(logPath)
-		if from > len(ls) {
-			from = 0
+	// Ctrl-C closes interrupted; the main goroutine notices it between steps and runs
+	// the cleanup itself, so the cleanup never races a step that is creating a track.
+	interrupted := make(chan struct{})
+	isInterrupted := func() bool {
+		select {
+		case <-interrupted:
+			return true
+		default:
+			return false
 		}
-		return problems(ls[from:])
+	}
+	// sleep waits d, cut short by Ctrl-C.
+	sleep := func(d time.Duration) {
+		select {
+		case <-interrupted:
+		case <-time.After(d):
+		}
+	}
+	// An unreadable log fails the step: no log lines must never read as PASS.
+	mark := func() (int, error) { return scanLines(logPath, 0, nil) }
+	collect := func(from int) ([]string, error) {
+		sleep(time.Duration(settle * float64(time.Second)))
+		ls, err := linesSince(logPath, from)
+		return problems(ls), err
 	}
 	step := func(name string, run func() (string, error)) bool {
-		m := mark()
+		if isInterrupted() {
+			return false
+		}
+		m, merr := mark()
 		note, err := run()
 		s := checkStep{Name: name, Ok: err == nil, Note: note}
 		if err != nil {
 			s.Note = strings.TrimSpace(note + " " + err.Error())
 		}
-		s.Problems = collect(m)
+		ps, cerr := collect(m)
+		s.Problems = ps
 		if len(s.Problems) > 0 {
 			s.Ok = false
+		}
+		if lerr := errors.Join(merr, cerr); lerr != nil {
+			s.Ok = false
+			s.Note = strings.TrimSpace(s.Note + " (cannot read Live's log: " + lerr.Error() + ")")
 		}
 		rep.Steps = append(rep.Steps, s)
 		return err == nil
 	}
 
-	// main volume to 0 for the run
-	vol, _ := lc.get("live_set master_track mixer_device volume", "value")
-	lc.set("live_set master_track mixer_device volume", "value", 0.0)
+	// main volume to 0 for the run, only when its value could be read for the restore
+	vol, volErr := lc.get("live_set master_track mixer_device volume", "value")
+	if volErr == nil {
+		lc.set("live_set master_track mixer_device volume", "value", 0.0)
+	} else {
+		fmt.Fprintf(stderr, "check-device: cannot read the main volume, so it is left as it is: %v\n", volErr)
+	}
 
 	// cleanup runs once, at the end or on Ctrl-C: stop, restore the volume, remove the
 	// test track unless --keep. testTrack is the id of a track this run made and has not deleted.
@@ -219,7 +248,9 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 	cleanup := func() {
 		once.Do(func() {
 			lc.call("live_set", "stop_playing")
-			lc.set("live_set master_track mixer_device volume", "value", vol)
+			if volErr == nil {
+				lc.set("live_set master_track mixer_device volume", "value", vol)
+			}
 			mu.Lock()
 			id := testTrack
 			mu.Unlock()
@@ -242,14 +273,18 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 			return
 		}
 		fmt.Fprintln(stderr, "check-device: interrupted; restoring the main volume and removing the test track (Ctrl-C again to quit now)")
-		go func() {
-			if _, ok := <-sig; ok {
-				exitFn(130)
-			}
-		}()
+		close(interrupted)
+		select {
+		case <-sig:
+			exitFn(130)
+		case <-done:
+		}
+	}()
+	abort := func() int {
 		cleanup()
 		exitFn(130)
-	}()
+		return 130
+	}
 
 	kinds := []string{kind}
 	if kind == "auto" {
@@ -266,6 +301,9 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 	var dev map[string]any
 	itemURI := ""
 	for _, k := range kinds {
+		if isInterrupted() {
+			return abort()
+		}
 		fn := "create_audio_track"
 		if k == "midi" {
 			fn = "create_midi_track"
@@ -305,6 +343,9 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 		}
 		removeTestTrack(lc, trackID, &rep, setTrack)
 	}
+	if isInterrupted() {
+		return abort()
+	}
 	if dev == nil {
 		return finishCheck(rep, stdout)
 	}
@@ -320,7 +361,7 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 		return "track and device selected (what Push's device view follows)", err
 	})
 
-	if t, _ := dev["type"].(string); t == "MaxDevice.MaxDevice" {
+	if t, _ := dev["type"].(string); t == "MaxDevice.MaxDevice" && !isInterrupted() {
 		banks := map[string]any{}
 		if n, err := lc.call(devPath, "get_bank_count"); err == nil {
 			var names []any
@@ -365,6 +406,7 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 
 	step("play", func() (string, error) {
 		note := "transport running"
+		var clipErr error
 		if rep.Track == "midi" {
 			slot := trackPath + " clip_slots 0"
 			if _, err := lc.call(slot, "create_clip", 4.0); err == nil {
@@ -373,13 +415,20 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 					specs = append(specs, map[string]any{"new": "Clip.MidiNoteSpecification", "args": map[string]any{
 						"pitch": p, "start_time": float64(i) * 0.5, "duration": 0.45, "velocity": 100}})
 				}
-				lc.call(slot+" clip", "add_new_notes", specs)
-				lc.call(slot, "fire")
-				note = "clip of 6 notes playing"
+				if _, err := lc.call(slot+" clip", "add_new_notes", specs); err != nil {
+					clipErr = fmt.Errorf("add_new_notes: %w", err)
+				} else if _, err := lc.call(slot, "fire"); err != nil {
+					clipErr = fmt.Errorf("fire: %w", err)
+				} else {
+					note = "clip of 6 notes playing"
+				}
 			}
 		}
 		_, err := lc.call("live_set", "start_playing")
-		time.Sleep(time.Duration(play * float64(time.Second)))
+		sleep(time.Duration(play * float64(time.Second)))
+		if err == nil {
+			err = clipErr
+		}
 		return note, err
 	})
 
@@ -390,20 +439,22 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 		}
 		list, _ := ps.([]any)
 		rep.Parameters = len(list)
+		meta, err := paramMeta(lc, list)
+		if err != nil {
+			return "", err
+		}
 		swept := 0
-		for _, p := range list {
-			pid := idOf(p)
-			pp := fmt.Sprintf("id %d", pid)
-			en, _ := lc.get(pp, "is_enabled")
-			if en != true {
+		// Writes stay one request each: parameter 0 is Device On, and min, max and back
+		// in one tick could hide the passing values from the audio and Max threads.
+		for k, p := range list {
+			m := meta[k]
+			if m[0] != true {
 				continue
 			}
-			v, _ := lc.get(pp, "value")
-			mn, _ := lc.get(pp, "min")
-			mx, _ := lc.get(pp, "max")
-			lc.set(pp, "value", mn)
-			lc.set(pp, "value", mx)
-			lc.set(pp, "value", v)
+			pp := fmt.Sprintf("id %d", idOf(p))
+			lc.set(pp, "value", m[2])
+			lc.set(pp, "value", m[3])
+			lc.set(pp, "value", m[1])
 			swept++
 		}
 		return fmt.Sprintf("%d of %d parameters swept", swept, len(list)), nil
@@ -415,6 +466,9 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 		return "", err
 	})
 
+	if isInterrupted() {
+		return abort()
+	}
 	if !keep {
 		step("delete device", func() (string, error) {
 			return "", lc.deleteChecked(trackPath, "delete_device", deviceIndex(lc, trackPath, devID), devID)
@@ -422,6 +476,40 @@ func runCheckDevice(argv []string, stdout, stderr io.Writer) int {
 		removeTestTrack(lc, trackID, &rep, setTrack)
 	}
 	return finishCheck(rep, stdout)
+}
+
+// paramProps are read for each parameter before the sweep.
+var paramProps = [4]string{"is_enabled", "value", "min", "max"}
+
+// paramMeta reads paramProps of every parameter in batches of at most the script's
+// 1000 steps, instead of one round trip per read. A read that fails gives nil, as a
+// failed get did before.
+func paramMeta(lc liveClient, list []any) ([][4]any, error) {
+	const perBatch = 1000 / len(paramProps)
+	meta := make([][4]any, len(list))
+	for start := 0; start < len(list); start += perBatch {
+		end := min(start+perBatch, len(list))
+		var steps []any
+		for _, p := range list[start:end] {
+			pp := fmt.Sprintf("id %d", idOf(p))
+			for _, prop := range paramProps {
+				steps = append(steps, map[string]any{"cmd": "get", "args": map[string]any{"path": pp, "prop": prop}})
+			}
+		}
+		r, err := lc.do(map[string]any{"cmd": "batch", "args": map[string]any{"steps": steps, "continue": true}})
+		if err != nil {
+			return nil, err
+		}
+		res, _ := r.(map[string]any)
+		results, _ := res["steps"].([]any)
+		for i, s := range results {
+			k, j := start+i/len(paramProps), i%len(paramProps)
+			if m, _ := s.(map[string]any); k < end && m["ok"] == true {
+				meta[k][j] = m["result"]
+			}
+		}
+	}
+	return meta, nil
 }
 
 func itemArg(item string) any {
@@ -475,10 +563,7 @@ func finishCheck(rep checkReport, stdout io.Writer) int {
 			rep.Pass = false
 		}
 	}
-	enc := json.NewEncoder(stdout)
-	enc.SetIndent("", "  ")
-	enc.SetEscapeHTML(false)
-	enc.Encode(rep)
+	newEncoder(stdout, true).Encode(rep)
 	if rep.Pass {
 		return exitOK
 	}
@@ -518,7 +603,17 @@ func savedBanks(file string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	i := bytes.IndexByte(b, '{')
+	// The patcher JSON follows the "ptch" chunk header (tag + 4-byte length); a '{' byte
+	// in an earlier binary header must not be taken for it. Files without one: first '{'.
+	i := -1
+	if p := bytes.Index(b, []byte("ptch")); p >= 0 && p+8 <= len(b) {
+		if j := bytes.IndexByte(b[p+8:], '{'); j >= 0 {
+			i = p + 8 + j
+		}
+	}
+	if i < 0 {
+		i = bytes.IndexByte(b, '{')
+	}
 	if i < 0 {
 		return nil, fmt.Errorf("no patcher JSON in the file")
 	}

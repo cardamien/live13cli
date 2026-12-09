@@ -369,5 +369,250 @@ class ReloadTest(SocketCase):
         self.assertEqual(self.ask("reload")["error"], "reload-disabled")
 
 
+class StreamingAndEdgeCasesTest(SocketCase):
+    """End-to-end watch streaming, update_display fallback, MAX_LINE and bad-json."""
+
+    def test_watch_streams_events_and_cleans_up_on_close(self):
+        self.start()
+        c = self.connect()
+        c.send(b'{"cmd":"watch","args":{"subs":[{"path":"live_set","prop":"tempo"}]}}\n')
+        initial = self.read_lines(c)[0]
+        self.assertTrue(initial["ok"], initial)
+        self.assertEqual(initial["result"]["watching"][0]["value"], 120.0)
+        self.assertTrue(self.surface.lcli_alive(self.surface._conns[0]))
+
+        self.surface.song().tempo = 135.0
+        ev = self.read_lines(c)[0]
+        self.assertEqual(ev["event"], "change")
+        self.assertEqual(ev["value"], 135.0)
+
+        c.close()
+        self.pump(3)
+        self.assertEqual(self.surface._conns, [])
+        self.assertEqual(self.surface.song()._tempo_listeners, [])
+
+    def test_update_display_pumps_when_timer_is_unavailable(self):
+        self.start()
+        self.surface._timer = None
+        c = self.connect()
+        c.send(b'{"cmd":"ping"}\n')
+        buf = b""
+        for _ in range(10):
+            self.surface.update_display()
+            try:
+                chunk = c.recv(65536)
+                if chunk:
+                    buf += chunk
+                    if b"\n" in buf:
+                        break
+            except BlockingIOError:
+                pass
+        self.assertTrue(json.loads(buf)["ok"])
+
+    def test_bad_json_replies_error_and_keeps_connection_usable(self):
+        self.start()
+        c = self.connect()
+        c.send(b'{bad json\n{"cmd":"ping"}\n')
+        replies = self.read_lines(c, want=2)
+        self.assertEqual(replies[0]["error"], "bad-json")
+        self.assertTrue(replies[1]["ok"])
+
+    def test_line_without_newline_over_max_line_replies_too_long(self):
+        self.start()
+        c = self.connect()
+        self.pump(2)
+        with mock.patch.object(T, "MAX_LINE", 1024):
+            c.send(b"a" * 2048)
+            replies = self.read_lines(c)
+        self.assertEqual(replies[0]["error"], "too-long")
+
+
+class TransportReliabilityTest(SocketCase):
+    """Phase 2A: B1, B4, S1, S2, S3."""
+
+    def test_flush_stops_when_send_accepts_nothing(self):  # B1
+        class Stuck(object):
+            calls = 0
+
+            def send(self, data):
+                Stuck.calls += 1
+                if Stuck.calls > 1000:
+                    raise RuntimeError("_flush spun on send() == 0")
+                return 0
+
+            def close(self):
+                pass
+
+        self.start()
+        conn = T._Conn(Stuck())
+        conn.outbuf = b"hello\n"
+        self.surface._conns.append(conn)
+        self.surface._flush(conn)
+        self.assertEqual(Stuck.calls, 1)
+        self.assertNotIn(conn, self.surface._conns)
+
+    def test_tick_budget_ignores_a_backward_wall_clock(self):  # B4
+        import itertools
+        self.start()
+        ran = []
+        handlers.COMMANDS["slow"] = lambda surface, args: (ran.append(1), time.sleep(0.005))[0] or 1
+        self.addCleanup(handlers.COMMANDS.pop, "slow", None)
+        c = self.connect()
+        self.pump(1)
+        c.send(b'{"cmd":"slow"}\n' * 5)
+        time.sleep(0.02)
+        backwards = itertools.count(1e9, -3600.0)  # every read is an hour earlier
+        with mock.patch.object(T, "TICK_BUDGET_S", 0.001), \
+                mock.patch.object(T.time, "time", side_effect=lambda: next(backwards)):
+            self.pump(1)
+        self.assertEqual(len(ran), 1, "the budget must stop new requests after the first")
+
+    def test_a_terminated_line_over_max_line_is_refused(self):  # S1
+        self.start()
+        seen = []
+        handlers.COMMANDS["echo"] = lambda surface, args: seen.append(args) or "ran"
+        self.addCleanup(handlers.COMMANDS.pop, "echo", None)
+        c = self.connect()
+        self.pump(2)
+        req = json.dumps({"cmd": "echo", "args": {"pad": "p" * 2048}}).encode() + b"\n"
+        with mock.patch.object(T, "MAX_LINE", 1024):
+            c.send(req)
+            replies = self.read_lines(c)
+        self.assertEqual(replies[0]["error"], "too-long")
+        self.assertEqual(seen, [])
+
+    def test_an_overlong_tail_after_complete_lines_is_refused_in_order(self):  # S1
+        self.start()
+        c = self.connect()
+        self.pump(2)
+        with mock.patch.object(T, "MAX_LINE", 1024):
+            c.send(b'{"cmd":"ping"}\n' + b"a" * 2048)
+            replies = self.read_lines(c, want=2)
+        self.assertEqual(len(replies), 2, replies)
+        self.assertTrue(replies[0]["ok"], replies)
+        self.assertEqual(replies[1]["error"], "too-long")
+
+    def test_a_busy_client_does_not_starve_the_others(self):  # S2
+        self.start()
+        handlers.COMMANDS["slow"] = lambda surface, args: time.sleep(0.005) or 1
+        self.addCleanup(handlers.COMMANDS.pop, "slow", None)
+        busy, other = self.connect(), self.connect()
+        busy.send(b'{"cmd":"slow"}\n' * 50)
+        other.send(b'{"cmd":"ping"}\n')
+        time.sleep(0.02)
+        got = b""
+        with mock.patch.object(T, "TICK_BUDGET_S", 0.001):
+            for _ in range(4):
+                self.pump(1)
+                try:
+                    got += other.recv(65536)
+                except BlockingIOError:
+                    pass
+        self.assertIn(b'"ok": true', got)
+
+    def test_lcli_send_refuses_a_closing_connection(self):  # S3
+        self.start()
+        self.connect()
+        self.pump(2)
+        conn = self.surface._conns[0]
+        self.assertTrue(self.surface.lcli_send(conn, {"event": "x"}))
+        conn.closing = True
+        before = conn.outbuf
+        self.assertFalse(self.surface.lcli_send(conn, {"event": "y"}))
+        self.assertEqual(conn.outbuf, before)
+
+    def test_lcli_send_reports_a_connection_its_flush_dropped(self):  # S3
+        self.start()
+        self.connect()
+        self.pump(2)
+        conn = self.surface._conns[0]
+        conn.sock.close()  # send() now fails: _flush drops the connection
+        self.assertFalse(self.surface.lcli_send(conn, {"event": "x"}))
+        self.assertNotIn(conn, self.surface._conns)
+
+    def test_a_non_object_request_is_bad_json_without_a_traceback(self):  # S3
+        self.start()
+        c = self.connect()
+        c.send(b'[]\n123\nnull\n"ping"\n')
+        replies = self.read_lines(c, want=4)
+        self.assertEqual([r["error"] for r in replies], ["bad-json"] * 4)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "errors.log")))
+
+    def test_the_connection_is_not_pinned_after_its_request(self):  # S3
+        self.start()
+        c = self.connect()
+        c.send(b'{"cmd":"ping"}\n')
+        self.assertTrue(self.read_lines(c)[0]["ok"])
+        self.assertIsNone(getattr(self.surface, "lcli_conn", None))
+
+    def test_teardown_leaves_a_symlink_in_place_of_the_socket(self):  # S3
+        self.start()
+        target = os.path.join(self.dir, "elsewhere.sock")
+        os.rename(T.SOCK_PATH, target)
+        os.symlink(target, T.SOCK_PATH)  # os.stat would follow it to the same inode
+        self.surface.disconnect()
+        self.assertTrue(os.path.islink(T.SOCK_PATH))
+
+
+class _FastSock(object):
+    """Never has input; accepts at most `per_send` bytes per send()."""
+
+    def __init__(self, per_send=1 << 30):
+        self.per_send = per_send
+        self.sent = 0
+
+    def recv(self, n):
+        raise BlockingIOError()
+
+    def send(self, data):
+        n = min(len(data), self.per_send)
+        self.sent += n
+        return n
+
+    def close(self):
+        pass
+
+
+class BufferCostTest(SocketCase):
+    """Phase 3A (B2): buffer work stays linear in the bytes moved."""
+
+    def test_pipelined_lines_are_split_in_linear_time(self):
+        self.start()
+        conn = T._Conn(_FastSock())
+        n = 200000
+        conn.inbuf = b'{"cmd":"ping"}\n' * n  # 3 MB of pipelined requests
+        self.surface._conns.append(conn)
+        handled = []
+        with mock.patch.object(T, "TICK_BUDGET_S", 600), \
+                mock.patch.object(self.surface, "_handle", lambda line, c: handled.append(1) or {"ok": True}):
+            t0 = time.monotonic()
+            self.surface._poll()
+            took = time.monotonic() - t0
+        self.assertEqual(len(handled), n)
+        self.assertEqual(len(conn.inbuf), 0)
+        self.assertLess(took, 2.0, "splitting %d lines took %.2f s" % (n, took))
+
+    def test_a_large_outbuf_drains_in_linear_time(self):
+        self.start()
+        sock = _FastSock(per_send=512)  # a slow reader: 512 bytes per send()
+        conn = T._Conn(sock)
+        size = 12 * 1024 * 1024
+        conn.outbuf = b"x" * size
+        t0 = time.monotonic()
+        self.surface._flush(conn)
+        took = time.monotonic() - t0
+        self.assertEqual(sock.sent, size)
+        self.assertEqual(len(conn.outbuf), 0)
+        self.assertLess(took, 2.0, "draining %d bytes took %.2f s" % (size, took))
+
+    def test_buffers_accept_bytes_and_stay_bytearrays(self):
+        conn = T._Conn(_FastSock())
+        conn.outbuf = b"abc"
+        conn.inbuf = b"x\n"
+        self.assertIsInstance(conn.outbuf, bytearray)
+        self.assertIsInstance(conn.inbuf, bytearray)
+        self.assertEqual(conn.outbuf, b"abc")
+
+
 if __name__ == "__main__":
     unittest.main()

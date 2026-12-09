@@ -1,8 +1,42 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-09)
+
+Restart Live after installing: the Remote Script's `__init__.py` changed. Tested on Live 13.0.0 (beta) with Python 3.14.5.
+
+Added:
 
 - `restart [--discard] [--force]`: quits Live and relaunches it (the running app, or the `.app` in `LIVE13CLI_APP` when Live is not running), then waits for the script. Refused while another client has a watch open; a Save dialog is cancelled unless `--discard`. Measured on a Live 13 beta: quit 2.3 s, relaunch to script 7.1 s.
+
+Fixed (Remote Script):
+
+- A peer that accepts no bytes can no longer hang Live's main thread; the per-tick budget and `watch --every` use a monotonic clock, so a clock change cannot stall or unbound them.
+- A request line over 4 MB is answered `too-long` also when it ends in a newline. One busy client no longer starves the others.
+- A JSON request that is not an object is answered `bad-json`. Malformed arguments (non-object `args`, the path step `--1`, non-string names, non-integer ids, bad `every`/`limit`/`depth`) are answered `bad-arg` or `bad-path`, not `exception`.
+- `batch` checks every step before running any of them, keeps the warnings of every step, and with `continue` records an unexpected exception as a failed step.
+- A watch registers one cleanup per connection, so ended subscriptions are freed. The id registry forgets the least recently used id first.
+
+Fixed (command):
+
+- `send` retries a request that was never sent, fails at once on a path that is not your socket, and keeps fractional `--timeout` values. `batch -` works with flags; `search` continuations keep `--timeout` and print warnings.
+- Number flags refuse NaN, Inf and trailing text; `watch --prop` refuses an empty name.
+- `watch` ends its Ctrl-C handler on return, reports `resubscribed` only after a real subscription, and its reconnect pause respects `--for` and `--timeout`. `wait` writes its timeout message to stderr.
+- `log` no longer panics when a `Log.txt` vanishes during the lookup.
+- `check-device` leaves an unreadable main volume alone, fails a step when `Log.txt` cannot be read, runs its Ctrl-C cleanup between steps (never during track creation), reads saved Push banks after the `.amxd` `ptch` header, and reports failed `add_new_notes`/`fire`.
+- `restart` passes the app path to `osascript` as an argument, presses the Save dialog once (with an idempotency key) and reports a failed press, and with `LIVE13CLI_APP` watches only that app.
+
+Performance (stress cases from the test suite, on an Apple silicon Mac; everyday sessions are far smaller and gain less):
+
+| Case | 0.6.0 | 0.7.0 |
+|---|---|---|
+| 200,000 pipelined requests split by the Remote Script | 16.2 s | 0.3 s |
+| 12 MB reply sent to a client reading 512 bytes at a time | 4.7 s | 0.006 s |
+| `search` over 300,000 browser items | 7.6 s | 0.16 s |
+| Memory per request in the command | 1.06 MB | 24 KB |
+| `log mark` on a 150,000-line `Log.txt` | 25.3 MB, 10.7 ms | 0.2 MB, 2.5 ms |
+| `check-device` reads for a device with 300 parameters | 1,200 requests | 2 batches |
+
+The Remote Script buffers now grow and drain in place, `search` walks with a deque, and `log` and `check-device` stream `Log.txt` instead of keeping it whole.
 
 ## 0.6.0 (2026-12-08)
 

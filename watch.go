@@ -66,12 +66,15 @@ func buildWatch(argv []string) (*watchOpts, error) {
 	}
 	var subs []any
 	for _, p := range strings.Split(prop, ",") {
+		if strings.TrimSpace(p) == "" {
+			return nil, usageError{"--prop has an empty name (" + prop + ")"}
+		}
 		subs = append(subs, map[string]any{"path": strings.Join(path, " "), "prop": strings.TrimSpace(p)})
 	}
 	args := map[string]any{"subs": subs}
 	if e, ok := flags["every"]; ok {
-		ms, err := strconv.ParseFloat(e, 64)
-		if err != nil || ms < 0 {
+		ms, ok := parseNumber(e, false)
+		if !ok {
 			return nil, usageError{"--every needs milliseconds"}
 		}
 		args["every"] = ms
@@ -84,8 +87,8 @@ func buildWatch(argv []string) (*watchOpts, error) {
 		o.count = n
 	}
 	if f, ok := flags["for"]; ok {
-		secs, err := strconv.ParseFloat(f, 64)
-		if err != nil || secs <= 0 {
+		secs, ok := parseNumber(f, true)
+		if !ok {
 			return nil, usageError{"--for needs seconds"}
 		}
 		o.dur = time.Duration(secs * float64(time.Second))
@@ -108,8 +111,8 @@ func buildWatch(argv []string) (*watchOpts, error) {
 			}
 		}
 		if t, ok := flags["timeout"]; ok {
-			secs, err := strconv.ParseFloat(t, 64)
-			if err != nil || secs <= 0 {
+			secs, ok := parseNumber(t, true)
+			if !ok {
 				return nil, usageError{"--timeout needs seconds"}
 			}
 			o.timeout = time.Duration(secs * float64(time.Second))
@@ -160,8 +163,7 @@ func matches(op string, got, want any) bool {
 
 // runWatch streams events. It resubscribes when Live restarts the script.
 func runWatch(o *watchOpts, stdout, stderr io.Writer) int {
-	enc := json.NewEncoder(stdout)
-	enc.SetEscapeHTML(false)
+	enc := newEncoder(stdout, false)
 	start := time.Now()
 	var deadline time.Time
 	if o.isWait {
@@ -175,10 +177,14 @@ func runWatch(o *watchOpts, stdout, stderr io.Writer) int {
 	signal.Notify(sig, os.Interrupt)
 	defer signal.Stop(sig)
 	stop := make(chan struct{})
+	finished := make(chan struct{}) // ends the Ctrl-C goroutine when runWatch returns
+	defer close(finished)
 	var mu sync.Mutex
 	var current net.Conn
 	go func() {
-		if _, ok := <-sig; !ok {
+		select {
+		case <-sig:
+		case <-finished:
 			return
 		}
 		mu.Lock()
@@ -196,14 +202,36 @@ func runWatch(o *watchOpts, stdout, stderr io.Writer) int {
 			return false
 		}
 	}
+	// pause waits d, cut short by the deadline; false when Ctrl-C came meanwhile.
+	pause := func(d time.Duration) bool {
+		if !deadline.IsZero() {
+			d = max(min(d, time.Until(deadline)), 0)
+		}
+		select {
+		case <-stop:
+			return false
+		case <-time.After(d):
+			return true
+		}
+	}
+	line, err := json.Marshal(o.req)
+	if err != nil {
+		fmt.Fprintln(stderr, "live13cli: cannot encode the request:", err)
+		return exitUsage
+	}
 	changes := 0
 	sock := sockPath()
 	first := true
+	subscribed := false // a subscription was confirmed: a later one is a resubscribe
 	for {
 		var conn net.Conn
 		err := checkSockOwner(sock)
 		if err == nil {
-			conn, err = net.DialTimeout("unix", sock, 2*time.Second)
+			dialWait := 2 * time.Second
+			if !deadline.IsZero() {
+				dialWait = max(min(dialWait, time.Until(deadline)), time.Millisecond)
+			}
+			conn, err = net.DialTimeout("unix", sock, dialWait)
 		}
 		if err != nil {
 			if first {
@@ -211,12 +239,11 @@ func runWatch(o *watchOpts, stdout, stderr io.Writer) int {
 				return exitTransport
 			}
 			if !deadline.IsZero() && time.Now().After(deadline) {
-				return timeoutExit(o)
+				return timeoutExit(o, stderr)
 			}
-			if stopped() {
+			if stopped() || !pause(250*time.Millisecond) {
 				return exitOK
 			}
-			time.Sleep(250 * time.Millisecond)
 			continue
 		}
 		mu.Lock()
@@ -227,11 +254,15 @@ func runWatch(o *watchOpts, stdout, stderr io.Writer) int {
 		}
 		current = conn
 		mu.Unlock()
-		line, _ := json.Marshal(o.req)
-		conn.Write(append(line, '\n'))
-		r := bufio.NewReaderSize(conn, 1<<20)
+		conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, werr := conn.Write(append(line, '\n'))
+		conn.SetWriteDeadline(time.Time{})
+		r := bufio.NewReaderSize(conn, 16<<10) // ReadBytes grows past it for big events
 		code, done := func() (int, bool) {
 			defer conn.Close()
+			if werr != nil {
+				return 0, false // dropped before the request went out: resubscribe
+			}
 			for {
 				if !deadline.IsZero() {
 					conn.SetReadDeadline(deadline)
@@ -241,7 +272,7 @@ func runWatch(o *watchOpts, stdout, stderr io.Writer) int {
 				b, err := r.ReadBytes('\n')
 				if err != nil {
 					if ne, ok := err.(net.Error); ok && ne.Timeout() {
-						return timeoutExit(o), true
+						return timeoutExit(o, stderr), true
 					}
 					if stopped() {
 						return exitOK, true
@@ -274,9 +305,10 @@ func runWatch(o *watchOpts, stdout, stderr io.Writer) int {
 						}
 						enc.Encode(ev)
 					}
-					if !first && !o.isWait {
+					if subscribed && !o.isWait {
 						enc.Encode(map[string]any{"event": "resubscribed"})
 					}
+					subscribed = true
 					continue
 				}
 				if o.isWait {
@@ -307,13 +339,15 @@ func runWatch(o *watchOpts, stdout, stderr io.Writer) int {
 		}
 		first = false
 		fmt.Fprintln(stderr, "live13cli: Live restarted the script; resubscribing")
-		time.Sleep(250 * time.Millisecond)
+		if !pause(250 * time.Millisecond) {
+			return exitOK
+		}
 	}
 }
 
-func timeoutExit(o *watchOpts) int {
+func timeoutExit(o *watchOpts, stderr io.Writer) int {
 	if o.isWait {
-		fmt.Fprintf(os.Stderr, "live13cli: no matching value within %s\n", o.timeout)
+		fmt.Fprintf(stderr, "live13cli: no matching value within %s\n", o.timeout)
 		return exitTimeout
 	}
 	return exitOK // watch --for: the time is up

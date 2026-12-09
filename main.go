@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -31,18 +32,36 @@ func sockPath() string {
 	return filepath.Join(home, "Library", "Application Support", "live13cli", "live.sock")
 }
 
+// notSentError: the request never left the CLI. permanent marks a path that is not our
+// socket (not a socket, or another user's), which no amount of waiting fixes.
+type notSentError struct {
+	err       error
+	permanent bool
+}
+
+func (e *notSentError) Error() string { return e.err.Error() }
+func (e *notSentError) Unwrap() error { return e.err }
+
+func isNotSent(err error) (notSent, permanent bool) {
+	var ns *notSentError
+	if errors.As(err, &ns) {
+		return true, ns.permanent
+	}
+	return false, false
+}
+
 // checkSockOwner refuses a path that is not a socket owned by the current user, so a
 // request never goes to a socket another user planted.
 func checkSockOwner(sock string) error {
 	fi, err := os.Lstat(sock)
 	if err != nil {
-		return fmt.Errorf("no Live13CLI socket at %s (is Live running with the Live13CLI control surface selected?): %w", sock, err)
+		return &notSentError{err: fmt.Errorf("no Live13CLI socket at %s (is Live running with the Live13CLI control surface selected?): %w", sock, err)}
 	}
 	if fi.Mode()&os.ModeSocket == 0 {
-		return fmt.Errorf("%s is not a socket; refusing to connect", sock)
+		return &notSentError{err: fmt.Errorf("%s is not a socket; refusing to connect", sock), permanent: true}
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("%s is owned by uid %d, not by you (uid %d); refusing to connect", sock, st.Uid, os.Getuid())
+		return &notSentError{err: fmt.Errorf("%s is owned by uid %d, not by you (uid %d); refusing to connect", sock, st.Uid, os.Getuid()), permanent: true}
 	}
 	return nil
 }
@@ -51,21 +70,24 @@ func send(sock string, req map[string]any) (map[string]any, error) {
 	if err := checkSockOwner(sock); err != nil {
 		return nil, err
 	}
+	line, err := json.Marshal(req)
+	if err != nil {
+		return nil, &notSentError{err: fmt.Errorf("cannot encode the request: %w", err), permanent: true}
+	}
 	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("no Live13CLI socket at %s (is Live running with the Live13CLI control surface selected?): %w", sock, err)
+		return nil, &notSentError{err: fmt.Errorf("no Live13CLI socket at %s (is Live running with the Live13CLI control surface selected?): %w", sock, err)}
 	}
 	defer conn.Close()
 	wait := 10.0
 	if t, ok := req["timeout"].(float64); ok {
 		wait = t
 	}
-	conn.SetDeadline(time.Now().Add(time.Duration(wait+5) * time.Second))
-	line, _ := json.Marshal(req)
+	conn.SetDeadline(time.Now().Add(time.Duration((wait + 5) * float64(time.Second))))
 	if _, err := conn.Write(append(line, '\n')); err != nil {
 		return nil, err
 	}
-	resp, err := bufio.NewReaderSize(conn, 1<<20).ReadBytes('\n')
+	resp, err := bufio.NewReaderSize(conn, 16<<10).ReadBytes('\n') // ReadBytes grows past it for big replies
 	if errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("Live13CLI closed the connection without a reply; see %s", filepath.Join(filepath.Dir(sock), "errors.log"))
 	}
@@ -80,7 +102,7 @@ func send(sock string, req map[string]any) (map[string]any, error) {
 }
 
 // version is the release of the CLI and the Remote Script (handlers.py VERSION).
-const version = "0.6.0"
+const version = "0.7.0"
 
 // readOnly commands change nothing in Live, so a dropped connection can be retried.
 var readOnly = map[string]bool{"ping": true, "get": true, "children": true, "info": true, "survey": true, "browse": true, "search": true}
@@ -88,9 +110,11 @@ var readOnly = map[string]bool{"ping": true, "get": true, "children": true, "inf
 // readyWait is how long to wait for Live to bring the script back after a restart.
 var readyWait = 15 * time.Second
 
-// sendRetrying sends once, and once more after the script comes back when Live was
+// sendRetrying sends once, and again after the script comes back when Live was
 // restarting it: always for a "restarting" reply (nothing ran), and for a dropped
-// connection only on read-only commands (a write might already have run).
+// connection only on read-only commands (a write might already have run). While
+// waiting, a request that was never sent is retried until readyWait runs out; a path
+// that is not our socket fails at once.
 func sendRetrying(sock string, req map[string]any, stderr io.Writer) (map[string]any, error) {
 	out, err := send(sock, req)
 	cmd, _ := req["cmd"].(string)
@@ -99,7 +123,8 @@ func sendRetrying(sock string, req map[string]any, stderr io.Writer) (map[string
 	case err == nil:
 		retry = out["error"] == "restarting"
 	case readOnly[cmd]:
-		retry = true
+		_, permanent := isNotSent(err)
+		retry = !permanent
 	}
 	if !retry {
 		return out, err
@@ -108,13 +133,16 @@ func sendRetrying(sock string, req map[string]any, stderr io.Writer) (map[string
 	deadline := time.Now().Add(readyWait)
 	for time.Now().Before(deadline) {
 		time.Sleep(250 * time.Millisecond)
-		if c, derr := net.DialTimeout("unix", sock, 500*time.Millisecond); derr == nil {
-			c.Close()
-			out2, err2 := send(sock, req)
-			if err2 == nil && out2["error"] == "restarting" {
+		out, err = send(sock, req)
+		if err == nil {
+			if out["error"] == "restarting" {
 				continue
 			}
-			return out2, err2
+			return out, nil
+		}
+		notSent, permanent := isNotSent(err)
+		if permanent || !(notSent || readOnly[cmd]) {
+			return out, err
 		}
 	}
 	return out, err
@@ -128,13 +156,23 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		}
 		return exitOK
 	}
-	if len(argv) == 2 && argv[0] == "batch" && argv[1] == "-" {
-		data, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return exitUsage
+	if argv[0] == "batch" {
+		// "-" reads the steps from stdin, also with flags around it (batch - --continue);
+		// a "-" given as a flag's value (--key -) is left alone.
+		for i := 1; i < len(argv); i++ {
+			prev := argv[i-1]
+			valueFlag := strings.HasPrefix(prev, "--") && prev != "--continue" && prev != "--force" && prev != "--loadable" && prev != "--unsafe"
+			if argv[i] != "-" || valueFlag {
+				continue
+			}
+			data, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return exitUsage
+			}
+			argv = append(append([]string{}, argv[:i]...), append([]string{string(data)}, argv[i+1:]...)...)
+			break
 		}
-		argv = []string{"batch", string(data)}
 	}
 	if argv[0] == "version" {
 		fmt.Fprintln(stdout, "live13cli "+version)
@@ -187,9 +225,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	if req["cmd"] == "search" {
 		return runSearch(req, out, stdout, stderr)
 	}
-	enc := json.NewEncoder(stdout)
-	enc.SetIndent("", "  ")
-	enc.SetEscapeHTML(false)
+	enc := newEncoder(stdout, true)
 	if ok, _ := out["ok"].(bool); !ok {
 		enc.Encode(out)
 		return exitLive
@@ -198,14 +234,24 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+// newEncoder prints JSON as Live wrote it (no \u003c for <, > and &): indented for one
+// reply, one line per value for streams (search matches, watch events).
+func newEncoder(w io.Writer, indent bool) *json.Encoder {
+	enc := json.NewEncoder(w)
+	if indent {
+		enc.SetIndent("", "  ")
+	}
+	enc.SetEscapeHTML(false)
+	return enc
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 // runSearch prints matches as JSON lines and keeps asking for the next chunk.
 func runSearch(req map[string]any, out map[string]any, stdout, stderr io.Writer) int {
-	enc := json.NewEncoder(stdout)
-	enc.SetEscapeHTML(false)
+	enc := newEncoder(stdout, false)
 	// A continuation token lives in one script instance. If Live restarts the script
 	// mid-search, the search starts again from the first request once the script is
 	// back, and matches already printed (same uri) are skipped.
@@ -235,6 +281,9 @@ func runSearch(req map[string]any, out map[string]any, stdout, stderr io.Writer)
 			return exitOK
 		}
 		next := map[string]any{"cmd": "search", "args": map[string]any{"token": tok}}
+		if t, ok := req["timeout"]; ok {
+			next["timeout"] = t
+		}
 		var err error
 		out, err = send(sockPath(), next)
 		if (err != nil || out["error"] == "restarting") && !restarted {
@@ -245,6 +294,11 @@ func runSearch(req map[string]any, out map[string]any, stdout, stderr io.Writer)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return exitTransport
+		}
+		if ws, ok := out["warnings"].([]any); ok {
+			for _, w := range ws {
+				fmt.Fprintln(stderr, "live warning:", w)
+			}
 		}
 	}
 }

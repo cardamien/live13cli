@@ -5,30 +5,30 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
 // Replaced in tests.
 var (
-	// liveApp returns the .app path of the running Live ("" when none runs).
-	liveApp = func() string {
+	// liveApp returns the .app path of a running Live ("" when none runs). With want
+	// set (LIVE13CLI_APP), only that app counts: another Live version may be running.
+	liveApp = func(want string) string {
 		out, _ := exec.Command("pgrep", "-fl", `\.app/Contents/MacOS/Live$`).Output()
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			if i := strings.Index(line, "/Contents/MacOS/Live"); i > 0 {
 				if j := strings.Index(line, " /"); j >= 0 && j < i {
-					return line[j+1 : i]
+					if app := line[j+1 : i]; want == "" || filepath.Clean(app) == filepath.Clean(want) {
+						return app
+					}
 				}
 			}
 		}
 		return ""
 	}
 	quitLive = func(app string) error {
-		// ignoring application responses: the quit is answered only after any Save dialog closes.
-		script := fmt.Sprintf(`ignoring application responses
-tell application %q to quit
-end ignoring`, app)
-		return exec.Command("osascript", "-e", script).Run()
+		return exec.Command("osascript", quitArgs(app)...).Run()
 	}
 	openLive = func(app string) error {
 		out, err := exec.Command("open", "-g", "-a", app).CombinedOutput()
@@ -42,6 +42,23 @@ end ignoring`, app)
 	restartLaunchWait = 120 * time.Second
 	restartPoll       = 500 * time.Millisecond
 )
+
+// quitArgs are osascript's arguments to quit app. The path goes in as an argument, never
+// spliced into the script, so no path can change the script's meaning. ignoring
+// application responses: the quit is answered only after any Save dialog closes.
+func quitArgs(app string) []string {
+	return []string{
+		"-e", "on run argv",
+		"-e", "ignoring application responses",
+		"-e", "tell application (item 1 of argv) to quit",
+		"-e", "end ignoring",
+		"-e", "end run",
+		app,
+	}
+}
+
+// pollTimeout bounds each status request while restart polls Live.
+const pollTimeout = 2.0
 
 func liveResult(req map[string]any) (any, bool) {
 	out, err := liveRequest(req)
@@ -65,10 +82,11 @@ func runRestart(argv []string, stdout, stderr io.Writer) int {
 			return exitUsage
 		}
 	}
-	app := liveApp()
+	want := os.Getenv("LIVE13CLI_APP")
+	app := liveApp(want)
 	running := app != ""
-	if a := os.Getenv("LIVE13CLI_APP"); a != "" {
-		app = a
+	if want != "" {
+		app = want
 	} else if app == "" {
 		fmt.Fprintln(stderr, "live13cli: Live is not running, so there is no app to start; set LIVE13CLI_APP to its .app path")
 		return exitUsage
@@ -96,12 +114,13 @@ func runRestart(argv []string, stdout, stderr io.Writer) int {
 			return exitTransport
 		}
 		deadline := time.Now().Add(restartQuitWait)
-		for liveApp() != "" {
+		pressed := false // the dialog was answered; it may still show while it closes
+		for liveApp(want) != "" {
 			if time.Now().After(deadline) {
 				fmt.Fprintln(stderr, "live13cli: Live did not quit within 60 s; left as it is")
 				return exitTransport
 			}
-			if msg, ok := liveResult(map[string]any{"cmd": "get", "args": map[string]any{"path": "live_app", "prop": "current_dialog_message"}}); ok {
+			if msg, ok := liveResult(map[string]any{"cmd": "get", "timeout": pollTimeout, "args": map[string]any{"path": "live_app", "prop": "current_dialog_message"}}); ok && !pressed {
 				if s, _ := msg.(string); s != "" {
 					if !strings.HasPrefix(s, "Save changes") {
 						fmt.Fprintf(stderr, "live13cli: Live shows a dialog this command does not answer: %q; left as it is\n", s)
@@ -111,7 +130,18 @@ func runRestart(argv []string, stdout, stderr io.Writer) int {
 					if discard {
 						button = 0
 					}
-					liveRequest(map[string]any{"cmd": "call", "args": map[string]any{"path": "live_app", "fn": "press_current_dialog_button", "args": []any{button}}})
+					out, err := liveRequest(map[string]any{"cmd": "call", "key": newKey(), "timeout": pollTimeout,
+						"args": map[string]any{"path": "live_app", "fn": "press_current_dialog_button", "args": []any{button}}})
+					if err == nil {
+						if ok, _ := out["ok"].(bool); !ok {
+							err = fmt.Errorf("%v: %v", out["error"], out["message"])
+						}
+					}
+					if err != nil {
+						fmt.Fprintf(stderr, "live13cli: could not answer the Save dialog (%v); left as it is\n", err)
+						return exitTransport
+					}
+					pressed = true
 					if !discard {
 						fmt.Fprintln(stderr, "live13cli: refused: the set has unsaved changes; quit cancelled. Save it, or pass --discard to drop them")
 						return exitUsage
@@ -128,7 +158,7 @@ func runRestart(argv []string, stdout, stderr io.Writer) int {
 	}
 	deadline := time.Now().Add(restartLaunchWait)
 	for {
-		if _, ok := liveResult(map[string]any{"cmd": "ping"}); ok {
+		if _, ok := liveResult(map[string]any{"cmd": "ping", "timeout": pollTimeout}); ok {
 			break
 		}
 		if time.Now().After(deadline) {

@@ -24,7 +24,7 @@ func (f *fakeLiveApp) install(t *testing.T) {
 	})
 	t.Setenv("LIVE13CLI_APP", "")
 	restartQuitWait, restartLaunchWait, restartPoll = 100*time.Millisecond, 100*time.Millisecond, time.Millisecond
-	liveApp = func() string {
+	liveApp = func(want string) string {
 		if f.quitting && !f.dirty {
 			f.running, f.quitting = false, false
 		}
@@ -113,5 +113,174 @@ func TestRestartRejectsUnknownFlag(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := runRestart([]string{"restart", "--now"}, &out, &errb); code != exitUsage || f.quitting {
 		t.Fatalf("exit %d quitting %v", code, f.quitting)
+	}
+}
+
+func TestRestartNotRunningEnvAndMissingApp(t *testing.T) {
+	f := &fakeLiveApp{running: false}
+	f.install(t)
+	var out, errb bytes.Buffer
+	if code := runRestart([]string{"restart"}, &out, &errb); code != exitUsage || !strings.Contains(errb.String(), "LIVE13CLI_APP") {
+		t.Fatalf("not running without env: exit %d err %q", code, errb.String())
+	}
+
+	t.Setenv("LIVE13CLI_APP", "/Applications/Ableton Live 13.app")
+	out.Reset()
+	errb.Reset()
+	if code := runRestart([]string{"restart"}, &out, &errb); code != exitOK {
+		t.Fatalf("not running with env: exit %d err %q", code, errb.String())
+	}
+	if len(f.opened) != 1 || f.opened[0] != "/Applications/Ableton Live 13.app" {
+		t.Fatalf("opened = %v", f.opened)
+	}
+}
+
+func TestRestartRefusesUnreachableScriptAndUnknownDialog(t *testing.T) {
+	f := &fakeLiveApp{running: true}
+	f.install(t)
+	liveRequest = func(req map[string]any) (map[string]any, error) {
+		return map[string]any{"ok": false, "error": "exception"}, nil
+	}
+	var out, errb bytes.Buffer
+	if code := runRestart([]string{"restart"}, &out, &errb); code != exitUsage || f.quitting {
+		t.Fatalf("unreachable script: exit %d quitting %v err %q", code, f.quitting, errb.String())
+	}
+
+	f2 := &fakeLiveApp{running: true, dirty: true}
+	f2.install(t)
+	origReq := liveRequest
+	liveRequest = func(req map[string]any) (map[string]any, error) {
+		if req["cmd"] == "get" {
+			return map[string]any{"ok": true, "result": "Audio engine error"}, nil
+		}
+		return origReq(req)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := runRestart([]string{"restart", "--discard"}, &out, &errb); code != exitTransport || len(f2.pressed) != 0 {
+		t.Fatalf("unknown dialog: exit %d pressed %v err %q", code, f2.pressed, errb.String())
+	}
+}
+
+func TestRestartQuitAndLaunchTimeouts(t *testing.T) {
+	f := &fakeLiveApp{running: true}
+	f.install(t)
+	quitLive = func(string) error { return nil } // Live stays running
+	var out, errb bytes.Buffer
+	if code := runRestart([]string{"restart"}, &out, &errb); code != exitTransport || !strings.Contains(errb.String(), "did not quit") {
+		t.Fatalf("quit timeout: exit %d err %q", code, errb.String())
+	}
+
+	f2 := &fakeLiveApp{running: false}
+	f2.install(t)
+	t.Setenv("LIVE13CLI_APP", "/Applications/Ableton Live 13.app")
+	liveRequest = func(req map[string]any) (map[string]any, error) {
+		return map[string]any{"ok": false, "error": "restarting"}, nil
+	}
+	out.Reset()
+	errb.Reset()
+	if code := runRestart([]string{"restart"}, &out, &errb); code != exitTransport || !strings.Contains(errb.String(), "did not answer") {
+		t.Fatalf("launch timeout: exit %d err %q", code, errb.String())
+	}
+}
+
+// Phase 2D, B12: the app path reaches osascript as an argument, never inside the script.
+func TestQuitArgsPassThePathAsAnArgument(t *testing.T) {
+	app := `/Applications/Live “Bêta” "q".app`
+	args := quitArgs(app)
+	if args[len(args)-1] != app {
+		t.Fatalf("last argument %q, want the path", args[len(args)-1])
+	}
+	for _, a := range args[:len(args)-1] {
+		if strings.Contains(a, "Live") {
+			t.Errorf("the path is spliced into the script: %q", a)
+		}
+	}
+}
+
+// Phase 2D, B12: --discard presses Don't Save once (with a key and a short timeout) even
+// while the dialog is still closing; a failed press is reported, not called a cancel.
+func TestRestartPressesTheDialogOnceAndReportsAFailure(t *testing.T) {
+	f := &fakeLiveApp{running: true, dirty: true}
+	f.install(t)
+	polls := 0
+	liveApp = func(string) string { // Live takes a few polls to go once Don't Save is pressed
+		if len(f.pressed) > 0 {
+			polls++
+			if polls > 5 {
+				f.running = false
+			}
+		}
+		if f.running {
+			return "/Applications/Live Test.app"
+		}
+		return ""
+	}
+	var reqs []map[string]any
+	liveRequest = func(req map[string]any) (map[string]any, error) {
+		reqs = append(reqs, req)
+		switch req["cmd"] {
+		case "get":
+			if f.running {
+				return map[string]any{"ok": true, "result": `Save changes to "Untitled" before closing?`}, nil
+			}
+		case "call":
+			f.pressed = append(f.pressed, req["args"].(map[string]any)["args"].([]any)[0].(int))
+		case "ping":
+			f.running = true
+		}
+		return map[string]any{"ok": true, "result": nil}, nil
+	}
+	var out, errb bytes.Buffer
+	if code := runRestart([]string{"restart", "--discard"}, &out, &errb); code != exitOK {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	if len(f.pressed) != 1 || f.pressed[0] != 0 {
+		t.Errorf("pressed %v, want [0] once", f.pressed)
+	}
+	for _, r := range reqs {
+		if r["cmd"] == "call" && r["key"] == nil {
+			t.Errorf("press_current_dialog_button without a key: %v", r)
+		}
+		if (r["cmd"] == "get" || r["cmd"] == "ping") && r["timeout"] != pollTimeout {
+			t.Errorf("poll without the short timeout: %v", r)
+		}
+	}
+
+	f2 := &fakeLiveApp{running: true, dirty: true}
+	f2.install(t)
+	orig := liveRequest
+	liveRequest = func(req map[string]any) (map[string]any, error) {
+		if req["cmd"] == "call" {
+			return map[string]any{"ok": false, "error": "live-refused", "message": "no dialog"}, nil
+		}
+		return orig(req)
+	}
+	out.Reset()
+	errb.Reset()
+	code := runRestart([]string{"restart"}, &out, &errb)
+	if code != exitTransport || strings.Contains(errb.String(), "quit cancelled") || !strings.Contains(errb.String(), "could not answer") {
+		t.Errorf("failed press: exit %d err %q", code, errb.String())
+	}
+}
+
+// Phase 2D, B12: with LIVE13CLI_APP set, another running Live version is not taken for it.
+func TestRestartMatchesLIVE13CLIApp(t *testing.T) {
+	f := &fakeLiveApp{running: true} // "/Applications/Live Test.app" runs
+	f.install(t)
+	fakeApp := liveApp
+	liveApp = func(want string) string {
+		if app := fakeApp(want); want == "" || app == want {
+			return app
+		}
+		return ""
+	}
+	t.Setenv("LIVE13CLI_APP", "/Applications/Ableton Live 13.app")
+	var out, errb bytes.Buffer
+	if code := runRestart([]string{"restart"}, &out, &errb); code != exitOK {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	if f.quitting || len(f.opened) != 1 || f.opened[0] != "/Applications/Ableton Live 13.app" {
+		t.Errorf("want no quit of the other Live and a launch of the target: %+v", f)
 	}
 }

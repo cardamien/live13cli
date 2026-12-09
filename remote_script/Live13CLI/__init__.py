@@ -81,7 +81,9 @@ def files_hash():
 
 
 class _Conn(object):
-    __slots__ = ("sock", "inbuf", "outbuf", "closing", "closers", "streaming", "last")
+    # inbuf and outbuf are bytearrays, grown and consumed in place: immutable bytes made
+    # every recv, split and partial send copy the whole buffer (quadratic on big payloads).
+    __slots__ = ("sock", "_in", "_out", "closing", "closers", "streaming", "last")
 
     def __init__(self, sock):
         self.sock = sock
@@ -92,6 +94,22 @@ class _Conn(object):
         self.streaming = False  # a watch keeps the connection open for event lines
         self.last = time.monotonic()  # last time bytes arrived
 
+    @property
+    def inbuf(self):
+        return self._in
+
+    @inbuf.setter
+    def inbuf(self, value):
+        self._in = value if isinstance(value, bytearray) else bytearray(value)
+
+    @property
+    def outbuf(self):
+        return self._out
+
+    @outbuf.setter
+    def outbuf(self, value):
+        self._out = value if isinstance(value, bytearray) else bytearray(value)
+
 
 class Live13CLI(ControlSurface):
     def __init__(self, c_instance):
@@ -100,6 +118,7 @@ class Live13CLI(ControlSurface):
         self._sock_ino = None
         self._dir_ok = False
         self._conns = []
+        self._poll_cursor = 0  # round-robin start, so one busy client cannot starve the rest
         self._timer = None
         self.lcli_loaded_hash = files_hash()
         self.lcli_reload = os.environ.get("LIVE13CLI_DEV") == "1"  # `reload` runs code from a user-writable folder
@@ -140,7 +159,7 @@ class Live13CLI(ControlSurface):
         finally:
             os.umask(prev)
         os.chmod(SOCK_PATH, 0o600)
-        self._sock_ino = os.stat(SOCK_PATH).st_ino
+        self._sock_ino = os.lstat(SOCK_PATH).st_ino
         srv.listen(128)  # connections wait here between ticks; macOS refuses the overflow
         srv.setblocking(False)
         self._server = srv
@@ -203,19 +222,35 @@ class Live13CLI(ControlSurface):
 
     def _poll(self):
         self._accept_waiting()
-        start = time.time()
-        now = time.monotonic()
-        for c in list(self._conns):
+        now = time.monotonic()  # monotonic: a wall-clock jump must not unbound the budget
+        conns = list(self._conns)
+        if conns:
+            k = self._poll_cursor % len(conns)
+            conns = conns[k:] + conns[:k]
+            self._poll_cursor = k + 1
+        for c in conns:
             if not c.streaming and now - c.last > IDLE_S:
                 self._note("idle", "dropped a connection silent for %d s" % IDLE_S)
                 c.outbuf = b""
                 self._drop(c)
                 continue
             self._read(c)
-            while b"\n" in c.inbuf and time.time() - start < TICK_BUDGET_S:
-                line, c.inbuf = c.inbuf.split(b"\n", 1)
+            buf = c.inbuf
+            pos = 0  # lines before pos are answered; removed once, after the loop
+            while time.monotonic() - now < TICK_BUDGET_S:
+                nl = buf.find(b"\n", pos)
+                if nl < 0:
+                    break
+                line = bytes(buf[pos:nl])
+                pos = nl + 1
+                if len(line) > MAX_LINE:
+                    self._queue_reply(c, {"ok": False, "error": "too-long", "message": "request over %d bytes" % MAX_LINE})
+                    pos = len(buf)
+                    c.closing = True
+                    break
                 if line.strip():
                     self._queue_reply(c, self._handle(line, c))
+            del buf[:pos]
             self._flush(c)
 
     def _accept_waiting(self):
@@ -263,13 +298,18 @@ class Live13CLI(ControlSurface):
             if not chunk:
                 c.closing = True  # client finished sending; answer, flush, close
                 return
-            c.inbuf += chunk
+            c.inbuf.extend(chunk)
             got += len(chunk)
             c.last = time.monotonic()
-            if len(c.inbuf) > MAX_LINE and b"\n" not in c.inbuf:
-                self._queue_reply(c, {"ok": False, "error": "too-long", "message": "request over %d bytes" % MAX_LINE})
-                c.inbuf = b""
+            # Only the unterminated tail can still grow: look for a newline in its last
+            # MAX_LINE + 1 bytes, and only once the buffer is over the limit.
+            if len(c.inbuf) > MAX_LINE and c.inbuf.rfind(b"\n", len(c.inbuf) - MAX_LINE - 1) == -1:
+                # Keep the complete lines before it; cut the tail to MAX_LINE + 1 bytes and
+                # end it, so _poll answers it "too-long" after them, in order.
+                cut = c.inbuf.rfind(b"\n") + 1
+                c.inbuf = c.inbuf[:cut + MAX_LINE + 1] + b"\n"
                 c.closing = True
+                return
 
     def _queue_reply(self, c, reply):
         try:
@@ -277,17 +317,18 @@ class Live13CLI(ControlSurface):
         except Exception as e:
             self._note_error("encode", e)
             data = json.dumps({"ok": False, "error": "encode-failed", "message": repr(e)[:300]})
-        c.outbuf += (data + "\n").encode("utf-8")
+        c.outbuf.extend((data + "\n").encode("utf-8"))
 
     # ---- streaming API for handlers ----
 
     def lcli_send(self, c, obj):
-        """Queue one JSON line on a connection and try to send it now."""
-        if c not in self._conns:
+        """Queue one JSON line on a connection and try to send it now. False when the
+        connection is gone or closing (the line was not, or may not be, delivered)."""
+        if not self.lcli_alive(c):
             return False
         self._queue_reply(c, obj)
         self._flush(c)
-        return True
+        return self.lcli_alive(c)
 
     def lcli_on_close(self, c, fn):
         c.closers.append(fn)
@@ -305,7 +346,11 @@ class Live13CLI(ControlSurface):
                 c.outbuf = b""
                 c.closing = True
                 break
-            c.outbuf = c.outbuf[n:]
+            if n == 0:  # nothing accepted: the peer is gone; never spin on the main thread
+                c.outbuf = b""
+                c.closing = True
+                break
+            del c.outbuf[:n]  # bytearray drops its head in place, without copying the rest
         if len(c.outbuf) > BUF_CAP:  # the client does not read: drop it rather than grow
             self._note("outbuf", "dropped a connection that left %d bytes unread" % len(c.outbuf))
             c.outbuf = b""
@@ -332,12 +377,16 @@ class Live13CLI(ControlSurface):
             request = json.loads(line.decode("utf-8"))
         except Exception as e:
             return {"ok": False, "error": "bad-json", "message": str(e)}
+        if not isinstance(request, dict):
+            return {"ok": False, "error": "bad-json", "message": "a request must be a JSON object"}
         self.lcli_conn = conn
         try:
             return self._run(request)
         except Exception as e:
             self._note_error("run", e)
             return {"ok": False, "error": "exception", "message": repr(e)[:300]}
+        finally:
+            self.lcli_conn = None  # do not pin the connection after its request
 
     def _run(self, request):
         global handlers
@@ -384,7 +433,8 @@ class Live13CLI(ControlSurface):
         self._server = None
         try:
             # Only remove the socket file this instance created.
-            if self._sock_ino is not None and os.stat(SOCK_PATH).st_ino == self._sock_ino:
+            st = os.lstat(SOCK_PATH) if self._sock_ino is not None else None
+            if st is not None and stat.S_ISSOCK(st.st_mode) and st.st_ino == self._sock_ino:
                 os.unlink(SOCK_PATH)
         except Exception:
             pass
